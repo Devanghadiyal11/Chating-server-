@@ -35,7 +35,7 @@ from typing import Dict, List, Optional, Any
 import json
 
 import motor.motor_asyncio
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Depends, File, UploadFile
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Depends, File, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -538,6 +538,74 @@ def get_current_user_from_req(request: Request) -> str:
 
     raise HTTPException(status_code=401, detail="Authentication token required or expired.")
 
+def _extract_token_from_request(request: Request) -> Optional[str]:
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        tok = auth_header[7:].strip()
+        if tok:
+            return tok
+    tok = request.query_params.get("token")
+    return tok.strip() if tok else None
+
+async def get_optional_authenticated_user(request: Request) -> Optional[str]:
+    """Resolve authenticated username from session token if present and valid."""
+    token = _extract_token_from_request(request)
+    if not token:
+        return None
+    if token not in active_sessions and sessions_col is not None:
+        try:
+            db_sess = await sessions_col.find_one({"token": token})
+            if db_sess and db_sess.get("username"):
+                active_sessions[token] = {
+                    "username": db_sess["username"],
+                    "created_at": db_sess.get("created_at", time.time()),
+                }
+        except Exception:
+            pass
+    if token in active_sessions:
+        return normalize_username(active_sessions[token]["username"])
+    return None
+
+async def require_authenticated_user(request: Request) -> str:
+    """Strictly require a valid session token; never trust frontend-supplied sender."""
+    user = await get_optional_authenticated_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication token required or expired.")
+    return user
+
+def sanitize_deleted_message(doc: dict) -> dict:
+    """Ensure a message deleted for everyone never leaks its original content or media."""
+    if not doc.get("isDeletedForEveryone"):
+        return doc
+    clean = dict(doc)
+    clean["content"] = ""
+    clean["image"] = None
+    clean["audio"] = None
+    clean["audio_duration"] = None
+    clean["reactions"] = {}
+    clean["isEdited"] = False
+    clean["type"] = "chat"
+    return clean
+
+async def find_message_by_id(msg_id: str) -> Optional[dict]:
+    """Look up a message by id or clientMessageId in memory or MongoDB."""
+    clean_id = (msg_id or "").strip()
+    if not clean_id:
+        return None
+    msg = next(
+        (m for m in memory_messages if m.get("id") == clean_id or m.get("clientMessageId") == clean_id),
+        None,
+    )
+    if not msg and messages_col is not None:
+        try:
+            msg = await messages_col.find_one(
+                {"$or": [{"id": clean_id}, {"clientMessageId": clean_id}]},
+                {"_id": 0},
+            )
+        except Exception as e:
+            print(f"[DB Error] Finding message {clean_id}: {e}")
+    return msg
+
 last_seq_time_ms = int(time.time() * 1000)
 
 def get_next_seq() -> int:
@@ -667,12 +735,13 @@ def purge_dummy_messages():
     global memory_messages, memory_events
     memory_messages = [
         m for m in memory_messages
-        if bool(str(m.get("content", "")).strip()) or bool(m.get("image")) or bool(m.get("audio"))
+        if bool(m.get("isDeletedForEveryone")) or bool(str(m.get("content", "")).strip()) or bool(m.get("image")) or bool(m.get("audio"))
     ]
     memory_events = [
         ev for ev in memory_events
         if ev.get("type") != "message.created" or (
             isinstance(ev.get("payload"), dict) and (
+                bool(ev["payload"].get("isDeletedForEveryone")) or
                 bool(str(ev["payload"].get("content", "")).strip()) or
                 bool(ev["payload"].get("image")) or
                 bool(ev["payload"].get("audio"))
@@ -689,15 +758,23 @@ def ensure_msg_datetime(doc: dict) -> dict:
         doc["created_at"] = doc["datetime"]
     return doc
 
-async def load_messages(since_id: Optional[str] = None, after_seq: Optional[int] = None, limit: int = 2000) -> List[dict]:
-    """Load persistent chat history from MongoDB Atlas with in-memory fast fallback, strictly respecting chat-clear boundary."""
+async def load_messages(since_id: Optional[str] = None, after_seq: Optional[int] = None, limit: int = 2000, viewer: Optional[str] = None) -> List[dict]:
+    """Load persistent chat history from MongoDB Atlas with in-memory fast fallback, strictly respecting chat-clear boundary and per-user deletions."""
     now_ms = int(time.time() * 1000)
     cleared_seq = settings_cache.get("cleared_before_seq", 0)
     cleared_ms = settings_cache.get("cleared_at_ms", 0)
+    viewer_norm = normalize_username(viewer) if viewer else ""
 
     effective_after_seq = cleared_seq
     if after_seq is not None:
         effective_after_seq = max(cleared_seq, after_seq)
+
+    def _is_visible(doc: dict) -> bool:
+        if viewer_norm:
+            deleted_for = [normalize_username(u) for u in (doc.get("deletedFor") or [])]
+            if viewer_norm in deleted_for:
+                return False
+        return bool(doc.get("isDeletedForEveryone")) or bool(str(doc.get("content", "")).strip()) or bool(doc.get("image")) or bool(doc.get("audio"))
 
     if messages_col is not None:
         try:
@@ -710,6 +787,8 @@ async def load_messages(since_id: Optional[str] = None, after_seq: Optional[int]
                     {"expires_at": {"$gt": now_ms}}
                 ]
             }
+            if viewer_norm:
+                query["deletedFor"] = {"$ne": viewer_norm}
             if since_id:
                 since_doc = await messages_col.find_one({"id": since_id}, {"seq": 1, "time_ms": 1})
                 if since_doc and "seq" in since_doc:
@@ -721,16 +800,16 @@ async def load_messages(since_id: Optional[str] = None, after_seq: Optional[int]
                 cursor = messages_col.find(query, {"_id": 0}).sort([("time_ms", 1), ("seq", 1)]).limit(limit)
                 db_msgs = []
                 async for doc in cursor:
-                    if bool(str(doc.get("content", "")).strip()) or bool(doc.get("image")) or bool(doc.get("audio")):
-                        db_msgs.append(ensure_msg_datetime(doc))
+                    if _is_visible(doc):
+                        db_msgs.append(sanitize_deleted_message(ensure_msg_datetime(doc)))
                 return db_msgs
             else:
                 # Retrieve the most recent post-clear messages up to limit in chronological order
                 cursor = messages_col.find(query, {"_id": 0}).sort([("time_ms", -1), ("seq", -1)]).limit(limit)
                 db_msgs = []
                 async for doc in cursor:
-                    if bool(str(doc.get("content", "")).strip()) or bool(doc.get("image")) or bool(doc.get("audio")):
-                        db_msgs.append(ensure_msg_datetime(doc))
+                    if _is_visible(doc):
+                        db_msgs.append(sanitize_deleted_message(ensure_msg_datetime(doc)))
                 db_msgs.reverse()
                 return db_msgs
         except Exception as e:
@@ -739,12 +818,12 @@ async def load_messages(since_id: Optional[str] = None, after_seq: Optional[int]
     # Fallback to memory_messages
     purge_dummy_messages()
     valid_mem = [
-        ensure_msg_datetime(m) for m in memory_messages
+        sanitize_deleted_message(ensure_msg_datetime(m)) for m in memory_messages
         if not m.get("soft_deleted")
         and m.get("seq", 0) > effective_after_seq
         and m.get("time_ms", 0) > cleared_ms
         and not (m.get("expires_at") and m["expires_at"] < now_ms)
-        and (bool(str(m.get("content", "")).strip()) or bool(m.get("image")) or bool(m.get("audio")))
+        and _is_visible(m)
     ]
     if since_id:
         idx = next((i for i, m in enumerate(valid_mem) if m.get("id") == since_id), -1)
@@ -851,6 +930,23 @@ async def publish_event(
             "type": "delete_message",
             "msg_id": payload.get("msg_id")
         })
+    elif event_type == "message.edited":
+        await room.broadcast({
+            "type": "message_edited",
+            "msg_id": payload.get("msg_id"),
+            "id": payload.get("id") or payload.get("msg_id"),
+            "content": payload.get("content"),
+            "isEdited": True,
+            "updatedAt": payload.get("updatedAt")
+        })
+    elif event_type == "message.deleted_for_everyone":
+        await room.broadcast({
+            "type": "message_deleted_for_everyone",
+            "msg_id": payload.get("msg_id"),
+            "id": payload.get("id") or payload.get("msg_id"),
+            "isDeletedForEveryone": True,
+            "deletedAt": payload.get("deletedAt")
+        })
     elif event_type == "chat.cleared":
         await room.broadcast({
             "type": "chat_cleared",
@@ -891,6 +987,12 @@ class ReactionPayload(BaseModel):
 
 class NudgePayload(BaseModel):
     sender: str
+
+class EditMessagePayload(BaseModel):
+    content: str
+
+class DeleteMessagePayload(BaseModel):
+    mode: str
 
 class SettingsPayload(BaseModel):
     anniversary_date: Optional[str] = None
@@ -987,11 +1089,13 @@ async def health_check():
     }
 
 @app.get("/api/messages")
-async def get_messages(since_id: Optional[str] = None, after_seq: Optional[int] = None, limit: Optional[int] = 2000, username: Optional[str] = None):
-    if username:
-        room.touch(username)
+async def get_messages(request: Request, since_id: Optional[str] = None, after_seq: Optional[int] = None, limit: Optional[int] = 2000, username: Optional[str] = None):
+    auth_user = await get_optional_authenticated_user(request)
+    viewer = auth_user or (normalize_username(username) if username else None)
+    if viewer:
+        room.touch(viewer)
     safe_limit = min(max(1, limit or 2000), 5000)
-    msgs = await load_messages(since_id=since_id, after_seq=after_seq, limit=safe_limit)
+    msgs = await load_messages(since_id=since_id, after_seq=after_seq, limit=safe_limit, viewer=viewer)
     # Encrypt photos for safe transit across the network
     wire_msgs = []
     for m in msgs:
@@ -1187,36 +1291,238 @@ async def send_nudge(req: NudgePayload):
     await publish_event("nudge.created", req.sender, payload)
     return {"status": "ok"}
 
-@app.delete("/api/messages/{msg_id}")
-async def delete_single_message(msg_id: str):
-    global memory_messages
-    target_msg = next((m for m in memory_messages if m.get("id") == msg_id), None)
-    if not target_msg and messages_col is not None:
-        target_msg = await messages_col.find_one({"id": msg_id})
+async def perform_edit_message(msg_id: str, new_content: str, actor: str) -> dict:
+    """Validate ownership, edit a text message in MongoDB and memory, and broadcast update."""
+    clean_id = (msg_id or "").strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid message ID")
 
-    # If photo message, soft-delete in images collection so it remains permanently in MongoDB
-    if target_msg and target_msg.get("image") and images_col is not None:
+    trimmed = (new_content or "").strip()
+    if not trimmed:
+        raise HTTPException(status_code=400, detail="Message content cannot be empty")
+
+    target_msg = await find_message_by_id(clean_id)
+    if not target_msg or target_msg.get("soft_deleted") or target_msg.get("cleared_from_chat"):
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    if normalize_username(target_msg.get("sender")) != actor:
+        raise HTTPException(status_code=403, detail="You can only edit your own messages")
+
+    if target_msg.get("isDeletedForEveryone"):
+        raise HTTPException(status_code=400, detail="Cannot edit a deleted message")
+
+    deleted_for = [normalize_username(u) for u in (target_msg.get("deletedFor") or [])]
+    if actor in deleted_for:
+        raise HTTPException(status_code=400, detail="Cannot edit a deleted message")
+
+    if target_msg.get("image") or target_msg.get("audio") or target_msg.get("type") not in ("chat", None):
+        raise HTTPException(status_code=400, detail="Only text messages can be edited")
+
+    target_id = target_msg.get("id") or clean_id
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if messages_col is not None:
+        try:
+            res = await messages_col.update_one(
+                {
+                    "id": target_id,
+                    "isDeletedForEveryone": {"$ne": True},
+                    "soft_deleted": {"$ne": True},
+                },
+                {"$set": {"content": trimmed, "isEdited": True, "updatedAt": now_iso}},
+            )
+            if res.matched_count == 0:
+                raise HTTPException(status_code=409, detail="Message was deleted or is no longer editable")
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"[DB Error] Editing message in MongoDB: {e}")
+            raise HTTPException(status_code=500, detail="Failed to save edited message")
+
+    updated_msg = dict(target_msg)
+    updated_msg["content"] = trimmed
+    updated_msg["isEdited"] = True
+    updated_msg["updatedAt"] = now_iso
+
+    for idx, m in enumerate(memory_messages):
+        if m.get("id") == target_id or m.get("clientMessageId") == clean_id:
+            memory_messages[idx]["content"] = trimmed
+            memory_messages[idx]["isEdited"] = True
+            memory_messages[idx]["updatedAt"] = now_iso
+            updated_msg = dict(memory_messages[idx])
+            break
+
+    await publish_event(
+        "message.edited",
+        actor,
+        {
+            "msg_id": target_id,
+            "id": target_id,
+            "content": trimmed,
+            "isEdited": True,
+            "updatedAt": now_iso,
+        },
+    )
+    return ensure_msg_datetime(updated_msg)
+
+@app.patch("/api/messages/{msg_id}")
+async def edit_message(msg_id: str, req: EditMessagePayload, request: Request):
+    actor = await require_authenticated_user(request)
+    room.touch(actor)
+    updated = await perform_edit_message(msg_id, req.content, actor)
+    return {"status": "ok", "message": updated}
+
+async def perform_delete_message(msg_id: str, mode: str, actor: str) -> dict:
+    """Validate ownership and deletion mode, soft-delete in MongoDB/memory, and notify clients."""
+    clean_id = (msg_id or "").strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid message ID")
+
+    if mode not in ("for_me", "for_everyone"):
+        raise HTTPException(status_code=400, detail="Invalid deletion mode. Use 'for_me' or 'for_everyone'.")
+
+    target_msg = await find_message_by_id(clean_id)
+    if not target_msg or target_msg.get("soft_deleted") or target_msg.get("cleared_from_chat"):
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    if normalize_username(target_msg.get("sender")) != actor:
+        raise HTTPException(status_code=403, detail="You can only delete your own messages")
+
+    target_id = target_msg.get("id") or clean_id
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if mode == "for_me":
+        if messages_col is not None:
+            try:
+                await messages_col.update_one(
+                    {"id": target_id},
+                    {"$addToSet": {"deletedFor": actor}},
+                )
+            except Exception as e:
+                print(f"[DB Error] Deleting message for user in MongoDB: {e}")
+                raise HTTPException(status_code=500, detail="Failed to delete message")
+
+        for m in memory_messages:
+            if m.get("id") == target_id or m.get("clientMessageId") == clean_id:
+                deleted_list = list(m.get("deletedFor") or [])
+                if actor not in [normalize_username(u) for u in deleted_list]:
+                    deleted_list.append(actor)
+                m["deletedFor"] = deleted_list
+
+        # Notify ONLY the deleting user across their active WS connection
+        await _send_ws_user(
+            actor,
+            {
+                "type": "message_deleted_for_me",
+                "msg_id": target_id,
+                "id": target_id,
+                "deleted_for": actor,
+            },
+        )
+        return {"status": "deleted", "mode": "for_me", "msg_id": target_id}
+
+    # mode == "for_everyone"
+    if target_msg.get("image") and images_col is not None:
         try:
             await images_col.update_one(
-                {"id": msg_id},
-                {"$set": {"soft_deleted": True, "deleted_at": datetime.now(timezone.utc).isoformat()}}
+                {"id": target_id},
+                {"$set": {"soft_deleted": True, "deleted_at": now_iso}},
             )
         except Exception as e:
             print(f"[DB Error] Soft-deleting image in images collection: {e}")
 
+    for im in memory_images:
+        if im.get("id") == target_id:
+            im["soft_deleted"] = True
+
+    deleted_fields = {
+        "isDeletedForEveryone": True,
+        "deletedAt": now_iso,
+        "content": "",
+        "image": None,
+        "audio": None,
+        "audio_duration": None,
+        "reactions": {},
+        "isEdited": False,
+        "type": "chat",
+    }
+
     if messages_col is not None:
         try:
-            if target_msg and target_msg.get("image"):
-                await messages_col.update_one({"id": msg_id}, {"$set": {"soft_deleted": True}})
-            else:
-                await messages_col.delete_one({"id": msg_id})
+            await messages_col.update_one(
+                {"id": target_id},
+                {"$set": deleted_fields},
+            )
         except Exception as e:
-            print(f"[DB Error] Deleting message from messages collection: {e}")
+            print(f"[DB Error] Soft-deleting message for everyone in MongoDB: {e}")
+            raise HTTPException(status_code=500, detail="Failed to delete message")
 
-    memory_messages = [m for m in memory_messages if m.get("id") != msg_id]
+    for m in memory_messages:
+        if m.get("id") == target_id or m.get("clientMessageId") == clean_id:
+            m.update(deleted_fields)
 
-    await publish_event("message.deleted", "user", {"msg_id": msg_id})
-    return {"status": "deleted"}
+    # Scrub any cached message.created event payload so deleted content never replays from /api/events
+    for ev in memory_events:
+        if ev.get("type") == "message.created" and isinstance(ev.get("payload"), dict):
+            ev_msg_id = ev["payload"].get("id")
+            if ev_msg_id == target_id or ev["payload"].get("clientMessageId") == clean_id:
+                ev["payload"].update(deleted_fields)
+
+    if events_col is not None:
+        try:
+            await events_col.update_many(
+                {"type": "message.created", "payload.id": target_id},
+                {
+                    "$set": {
+                        "payload.isDeletedForEveryone": True,
+                        "payload.deletedAt": now_iso,
+                        "payload.content": "",
+                        "payload.image": None,
+                        "payload.audio": None,
+                        "payload.audio_duration": None,
+                        "payload.reactions": {},
+                        "payload.isEdited": False,
+                        "payload.type": "chat",
+                    }
+                },
+            )
+        except Exception as e:
+            print(f"[DB Error] Scrubbing message.created event payload: {e}")
+
+    await publish_event(
+        "message.deleted_for_everyone",
+        actor,
+        {
+            "msg_id": target_id,
+            "id": target_id,
+            "isDeletedForEveryone": True,
+            "deletedAt": now_iso,
+        },
+    )
+    return {"status": "deleted", "mode": "for_everyone", "msg_id": target_id}
+
+@app.delete("/api/messages/{msg_id}")
+async def delete_single_message(
+    msg_id: str,
+    request: Request,
+    mode: Optional[str] = Query(None),
+):
+    actor = await require_authenticated_user(request)
+    room.touch(actor)
+
+    resolved_mode = mode
+    if not resolved_mode:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                resolved_mode = body.get("mode")
+        except Exception:
+            pass
+
+    if not resolved_mode:
+        raise HTTPException(status_code=400, detail="Deletion mode ('for_me' or 'for_everyone') is required.")
+
+    return await perform_delete_message(msg_id, str(resolved_mode).strip(), actor)
 
 @app.delete("/api/messages")
 async def clear_messages():
@@ -2072,10 +2378,30 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
                 })
                 continue
 
-            elif msg_type == "delete_message":
+            elif msg_type == "edit_message":
+                if not has_valid_token:
+                    await websocket.send_json({"type": "error", "content": "Authentication required to edit messages."})
+                    continue
                 msg_id = data.get("msg_id")
+                new_content = data.get("content", "")
                 if msg_id:
-                    await delete_single_message(msg_id)
+                    try:
+                        await perform_edit_message(str(msg_id), str(new_content), username)
+                    except HTTPException as exc:
+                        await websocket.send_json({"type": "error", "content": exc.detail})
+                continue
+
+            elif msg_type == "delete_message":
+                if not has_valid_token:
+                    await websocket.send_json({"type": "error", "content": "Authentication required to delete messages."})
+                    continue
+                msg_id = data.get("msg_id")
+                mode = str(data.get("mode", "for_everyone")).strip()
+                if msg_id:
+                    try:
+                        await perform_delete_message(str(msg_id), mode, username)
+                    except HTTPException as exc:
+                        await websocket.send_json({"type": "error", "content": exc.detail})
                 continue
 
             elif msg_type == "theme_change":

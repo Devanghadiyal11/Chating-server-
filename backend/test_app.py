@@ -392,6 +392,119 @@ def run_tests():
     except Exception as e:
         assert_test("WebRTC signaling tests", False, str(e))
 
+    # --- 12. WhatsApp-Style Edit & Delete Messages ---
+    print("\n--- 12. Testing WhatsApp-Style Edit & Delete Messages ---")
+    try:
+        client.delete("/api/messages")
+        him_token = client.post("/api/join", json={"pin": PRIVATE_PIN, "username": "Him"}).json()["token"]
+        her_token = client.post("/api/join", json={"pin": PRIVATE_PIN, "username": "Her"}).json()["token"]
+        him_headers = {"Authorization": f"Bearer {him_token}"}
+        her_headers = {"Authorization": f"Bearer {her_token}"}
+
+        # Send messages for edit/delete tests
+        client.post("/api/send", json={"msg_id": "ed_him_1", "sender": "Him", "content": "Original Him text"})
+        client.post("/api/send", json={"msg_id": "ed_her_1", "sender": "Her", "content": "Original Her text"})
+        client.post("/api/send", json={"msg_id": "ed_him_img", "sender": "Him", "content": "Photo cap", "image": dummy_base64})
+
+        # Unauthenticated edit/delete rejected
+        r_unauth_edit = client.patch("/api/messages/ed_him_1", json={"content": "Hacked"})
+        assert_test("Unauthenticated PATCH returns 401", r_unauth_edit.status_code == 401)
+        r_unauth_del = client.delete("/api/messages/ed_him_1?mode=for_everyone")
+        assert_test("Unauthenticated DELETE returns 401", r_unauth_del.status_code == 401)
+
+        # Cross-user edit/delete forbidden
+        r_him_edit_her = client.patch("/api/messages/ed_her_1", json={"content": "Nope"}, headers=him_headers)
+        assert_test("Him cannot edit Her's message (403)", r_him_edit_her.status_code == 403)
+        r_her_del_him = client.delete("/api/messages/ed_him_1?mode=for_everyone", headers=her_headers)
+        assert_test("Her cannot delete Him's message for everyone (403)", r_her_del_him.status_code == 403)
+        r_her_del_me_him = client.delete("/api/messages/ed_him_1?mode=for_me", headers=her_headers)
+        assert_test("Her cannot delete Him's message for me (403)", r_her_del_me_him.status_code == 403)
+
+        # Validation: empty content, image edit, invalid mode
+        r_empty_edit = client.patch("/api/messages/ed_him_1", json={"content": "   "}, headers=him_headers)
+        assert_test("Empty edit returns 400", r_empty_edit.status_code == 400)
+        r_img_edit = client.patch("/api/messages/ed_him_img", json={"content": "New cap"}, headers=him_headers)
+        assert_test("Editing image message returns 400", r_img_edit.status_code == 400)
+        r_bad_mode = client.delete("/api/messages/ed_him_1?mode=invalid", headers=him_headers)
+        assert_test("Invalid delete mode returns 400", r_bad_mode.status_code == 400)
+
+        # Live WebSocket edit + delete propagation
+        with client.websocket_connect(f"/ws/Him?token={him_token}") as ws_him:
+            with client.websocket_connect(f"/ws/Her?token={her_token}") as ws_her:
+                # Drain initial handshake frames (Him gets 3 on connect + 2 when Her connects; Her gets 3 on connect)
+                for _ in range(5):
+                    ws_him.receive_json()
+                for _ in range(3):
+                    ws_her.receive_json()
+
+                # Him edits his own message
+                r_edit_him = client.patch("/api/messages/ed_him_1", json={"content": "Edited Him text"}, headers=him_headers)
+                assert_test("Him edits his own message (200)", r_edit_him.status_code == 200 and r_edit_him.json()["message"]["isEdited"] is True)
+
+                # Both WS clients receive message.edited / message_edited
+                him_ev = ws_him.receive_json()
+                her_ev = ws_her.receive_json()
+                assert_test("WS broadcasts edit event to Him and Her",
+                    (him_ev.get("type") in ("event", "message_edited")) and (her_ev.get("type") in ("event", "message_edited"))
+                )
+                # Drain legacy/envelope pair
+                ws_him.receive_json()
+                ws_her.receive_json()
+
+                # Her edits her own message
+                r_edit_her = client.patch("/api/messages/ed_her_1", json={"content": "Edited Her text"}, headers=her_headers)
+                assert_test("Her edits her own message (200)", r_edit_her.status_code == 200 and r_edit_her.json()["message"]["content"] == "Edited Her text")
+                ws_him.receive_json()
+                ws_her.receive_json()
+                ws_him.receive_json()
+                ws_her.receive_json()
+
+                # Delete for me: Him hides ed_him_1 only for Him
+                r_del_me = client.delete("/api/messages/ed_him_1?mode=for_me", headers=him_headers)
+                assert_test("Him deletes own message for me (200)", r_del_me.status_code == 200 and r_del_me.json().get("mode") == "for_me")
+                him_del_ev = ws_him.receive_json()
+                assert_test("WS sends message_deleted_for_me to Him", him_del_ev.get("type") == "message_deleted_for_me" and him_del_ev.get("msg_id") == "ed_him_1")
+
+                # Verify REST visibility after delete for me
+                him_msgs = client.get("/api/messages", headers=him_headers).json().get("messages", [])
+                her_msgs = client.get("/api/messages", headers=her_headers).json().get("messages", [])
+                assert_test("Deleted-for-me message is hidden for Him", not any(m.get("id") == "ed_him_1" for m in him_msgs))
+                assert_test("Deleted-for-me message remains visible for Her", any(m.get("id") == "ed_him_1" and m.get("content") == "Edited Him text" for m in her_msgs))
+
+                # Delete for everyone: Her deletes ed_her_1 for both
+                r_del_all = client.delete("/api/messages/ed_her_1?mode=for_everyone", headers=her_headers)
+                assert_test("Her deletes own message for everyone (200)", r_del_all.status_code == 200 and r_del_all.json().get("mode") == "for_everyone")
+                ws_him.receive_json()
+                ws_her.receive_json()
+                ws_him.receive_json()
+                ws_her.receive_json()
+
+                # Verify REST & events scrub deleted-for-everyone content
+                him_msgs_after = client.get("/api/messages", headers=him_headers).json().get("messages", [])
+                her_msgs_after = client.get("/api/messages", headers=her_headers).json().get("messages", [])
+                her_msg_h = next((m for m in him_msgs_after if m.get("id") == "ed_her_1"), None)
+                her_msg_r = next((m for m in her_msgs_after if m.get("id") == "ed_her_1"), None)
+                assert_test("Deleted-for-everyone message has placeholder state & empty content for both",
+                    her_msg_h is not None and her_msg_h.get("isDeletedForEveryone") is True and her_msg_h.get("content") == ""
+                    and her_msg_r is not None and her_msg_r.get("isDeletedForEveryone") is True and her_msg_r.get("content") == ""
+                )
+
+                # Cannot edit a deleted-for-everyone message
+                r_edit_deleted = client.patch("/api/messages/ed_her_1", json={"content": "Revive"}, headers=her_headers)
+                assert_test("Cannot edit a deleted-for-everyone message (400)", r_edit_deleted.status_code == 400)
+
+                # Deleted content does not reappear in /api/events
+                evs_after = client.get("/api/events?after_seq=0", headers=him_headers).json().get("events", [])
+                leaked = any(
+                    ev.get("type") == "message.created"
+                    and ev.get("payload", {}).get("id") == "ed_her_1"
+                    and bool(ev.get("payload", {}).get("content"))
+                    for ev in evs_after
+                )
+                assert_test("Deleted-for-everyone content does not reappear in /api/events", not leaked)
+    except Exception as e:
+        assert_test("Edit & Delete tests", False, str(e))
+
     # --- Clean up after test ---
     client.delete("/api/messages")
 
