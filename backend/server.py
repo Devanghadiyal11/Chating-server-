@@ -37,6 +37,7 @@ import json
 import motor.motor_asyncio
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Depends, File, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -412,6 +413,9 @@ async def lifespan(app: FastAPI):
         mongo_client.close()
 
 app = FastAPI(title="Our Sweet Space 💕 - Couple Server", lifespan=lifespan)
+
+# Compress HTTP responses > 500 bytes to minimize outbound bandwidth
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # Allow CORS for Next.js on Vercel or local development
 app.add_middleware(
