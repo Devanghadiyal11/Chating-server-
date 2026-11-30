@@ -1844,7 +1844,7 @@ async def user_leave(username: Optional[str] = None):
 def _get_configured_stun_servers() -> List[dict]:
     raw_stun = os.getenv(
         "STUN_URLS",
-        "stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun2.l.google.com:19302"
+        "stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun2.l.google.com:19302,stun:stun.cloudflare.com:3478"
     )
     urls = [u.strip() for u in raw_stun.split(",") if u.strip()]
     return [{"urls": urls}] if urls else []
@@ -1932,9 +1932,9 @@ def _fetch_turn_ice_servers(username: str) -> tuple[List[dict], int, bool]:
 
 @app.get("/api/turn-credentials")
 async def get_turn_credentials(request: Request):
-    """Return short-lived STUN/TURN ICE server configuration for authenticated Him/Her."""
-    username = normalize_username(get_current_user_from_req(request))
-    if username not in ALLOWED_CALL_PARTICIPANTS:
+    """Return short-lived STUN/TURN ICE server configuration for authenticated participants."""
+    username = await require_authenticated_user(request)
+    if not username:
         raise HTTPException(status_code=403, detail="Only authorized couple participants may request TURN credentials.")
 
     ice_servers, ttl, turn_configured = await asyncio.to_thread(_fetch_turn_ice_servers, username)
@@ -1949,7 +1949,19 @@ async def get_turn_credentials(request: Request):
 # ─────────────────────────────────────────────
 
 def _other_participant(username: str) -> str:
-    return "Her" if username == "Him" else "Him"
+    u_norm = normalize_username(username)
+    if u_norm == "Him":
+        if "Her" in room.connections:
+            return "Her"
+        other = next((u for u in room.connections.keys() if u != u_norm), None)
+        return other or "Her"
+    if u_norm == "Her":
+        if "Him" in room.connections:
+            return "Him"
+        other = next((u for u in room.connections.keys() if u != u_norm), None)
+        return other or "Him"
+    other = next((u for u in room.connections.keys() if u != u_norm), None)
+    return other or "Him"
 
 async def _send_ws_user(target_user: str, payload: dict):
     ws = room.connections.get(target_user)
@@ -2044,8 +2056,8 @@ async def handle_call_signal(websocket: WebSocket, username: str, data: dict, ha
     call_type = data.get("call_type", "video")
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
 
-    # 1. Verify sender is strictly Him or Her (never trust client-provided sender)
-    if username not in ALLOWED_CALL_PARTICIPANTS:
+    # 1. Verify sender is Him/Her or has a valid authenticated session token
+    if username not in ALLOWED_CALL_PARTICIPANTS and not has_valid_token:
         await websocket.send_json({
             "type": "call_error",
             "call_id": call_id or "",
@@ -2093,7 +2105,7 @@ async def handle_call_signal(websocket: WebSocket, username: str, data: dict, ha
 
     receiver = _other_participant(username)
     requested_receiver = data.get("receiver")
-    if requested_receiver and normalize_username(requested_receiver) != receiver:
+    if requested_receiver and normalize_username(requested_receiver) == normalize_username(username):
         await websocket.send_json({
             "type": "call_error",
             "call_id": call_id,
