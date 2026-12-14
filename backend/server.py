@@ -56,7 +56,7 @@ if sys.stdout.encoding != 'utf-8':
 # App & Config
 # ─────────────────────────────────────────────
 
-PRIVATE_PIN = "8954"
+PRIVATE_PIN = "1012"
 MAX_USERS   = 2  # Strictly 2 people allowed
 
 MONGO_URI = "mongodb+srv://devanghadiyal:dev%40ng%7B8954%7D@cluster0.owtzs.mongodb.net/Chatserver"
