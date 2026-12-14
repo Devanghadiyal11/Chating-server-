@@ -38,7 +38,7 @@ import motor.motor_asyncio
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Depends, File, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
@@ -130,9 +130,36 @@ call_disconnect_tasks: Dict[str, asyncio.Task] = {}
 
 # Per-user hourly activity counts: {username -> {hour(0-23) -> count}}
 activity_hour_counts: Dict[str, Dict[int, int]] = {}
-# Touch tally for batched DB writes (flush every 15 touches per user)
+# Unflushed delta counts since last DB write: {username -> {hour(0-23) -> delta}}
+_activity_delta_counts: Dict[str, Dict[int, int]] = {}
+# Touch tally for batched DB writes (flush every 50 touches per user)
 _activity_touch_tally: Dict[str, int] = {}
-ACTIVITY_FLUSH_EVERY = 15
+ACTIVITY_FLUSH_EVERY = 50
+
+# Global version counters for HTTP ETag / 304 Not Modified & cache invalidation
+_data_version: int = 1
+_settings_version: int = 1
+_images_version: int = 1
+_activity_version: int = 1
+_has_expiring_messages: bool = False
+_images_cache: Dict[bool, tuple[int, List[dict]]] = {}  # include_cleared -> (version, encrypted_wire_list)
+_turn_cache: Dict[str, tuple[float, List[dict], int, bool]] = {}  # cache_key -> (expires_at, ice_servers, ttl, turn_configured)
+_http_session: Optional[requests.Session] = None
+
+def _get_http_session() -> requests.Session:
+    global _http_session
+    if _http_session is None:
+        _http_session = requests.Session()
+    return _http_session
+
+def _bump_data_version():
+    global _data_version
+    _data_version += 1
+
+def _bump_images_version():
+    global _images_version
+    _images_version += 1
+    _images_cache.clear()
 
 # Time-period definitions (hour ranges, label, emoji)
 ACTIVITY_PERIODS = [
@@ -143,12 +170,17 @@ ACTIVITY_PERIODS = [
 ]
 
 def record_activity_hour(username: str):
-    """Increment the in-memory hourly bucket for the current wall-clock hour."""
+    """Increment the in-memory hourly bucket and unflushed delta for the current wall-clock hour."""
+    global _activity_version
     hour = datetime.now().hour
     if username not in activity_hour_counts:
         activity_hour_counts[username] = {}
     activity_hour_counts[username][hour] = activity_hour_counts[username].get(hour, 0) + 1
+    if username not in _activity_delta_counts:
+        _activity_delta_counts[username] = {}
+    _activity_delta_counts[username][hour] = _activity_delta_counts[username].get(hour, 0) + 1
     _activity_touch_tally[username] = _activity_touch_tally.get(username, 0) + 1
+    _activity_version += 1
 
 def get_activity_pattern(username: str) -> Optional[dict]:
     """
@@ -175,20 +207,26 @@ def get_activity_pattern(username: str) -> Optional[dict]:
     return None
 
 async def flush_activity_to_db(username: str):
-    """Persist the in-memory hourly counts to MongoDB (upsert by username)."""
+    """Persist only the unflushed hourly delta counts to MongoDB (upsert by username)."""
     if activity_col is None:
         return
-    counts = activity_hour_counts.get(username, {})
-    if not counts:
+    deltas = _activity_delta_counts.pop(username, None)
+    if not deltas:
         return
     try:
-        inc_ops = {f"hours.{h}": v for h, v in counts.items()}
+        inc_ops = {f"hours.{h}": v for h, v in deltas.items() if v > 0}
+        if not inc_ops:
+            return
         await activity_col.update_one(
             {"_id": username},
             {"$inc": inc_ops, "$set": {"updated_at": datetime.now(timezone.utc).isoformat()}},
             upsert=True
         )
     except Exception as e:
+        # Restore deltas on failure so they aren't lost
+        existing = _activity_delta_counts.setdefault(username, {})
+        for h, v in deltas.items():
+            existing[h] = existing.get(h, 0) + v
         print(f"[Activity] DB flush error for {username}: {e}")
 
 # ─────────────────────────────────────────────
@@ -250,16 +288,26 @@ def check_rate_limit(key: str, max_calls: int = 40, period: float = 10.0) -> boo
 # ─────────────────────────────────────────────
 
 async def cleanup_expired_messages():
-    """Background task to prune expired disappearing messages."""
+    """Background task to prune expired disappearing messages only when needed."""
+    global _has_expiring_messages, memory_messages
     while True:
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(300)  # Check every 5 minutes instead of 60s
+            if not _has_expiring_messages and settings_cache.get("disappearing_mode", 0) == 0:
+                continue
             now_ms = int(time.time() * 1000)
             if messages_col is not None:
-                await messages_col.delete_many({
+                res = await messages_col.delete_many({
                     "expires_at": {"$ne": None, "$gt": 0, "$lt": now_ms}
                 })
-            global memory_messages
+                if res.deleted_count > 0:
+                    _bump_data_version()
+                # Check if any expiring messages remain
+                remaining = await messages_col.count_documents(
+                    {"expires_at": {"$ne": None, "$gt": 0}},
+                    limit=1
+                )
+                _has_expiring_messages = remaining > 0
             memory_messages = [
                 m for m in memory_messages
                 if not (m.get("expires_at") and m["expires_at"] < now_ms)
@@ -270,28 +318,31 @@ async def cleanup_expired_messages():
             print(f"[Cleanup] Error pruning expired messages: {e}")
 
 async def keep_alive_ping():
-    """Prevent Render Free Tier from spinning down by pinging health endpoint every 10 minutes."""
-    server_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SERVER_URL") or "https://chating-server-a39o.onrender.com"
+    """Optionally prevent Render Free Tier from spinning down using a lightweight HEAD request."""
+    if os.getenv("ENABLE_SELF_PING", "true").strip().lower() == "false":
+        return
+    server_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SERVER_URL")
+    if not server_url:
+        return  # Skip self-ping when not running on Render / no external URL configured
     health_url = server_url.rstrip("/") + "/health"
     try:
-        await asyncio.sleep(60)  # Wait 1 minute after startup
+        await asyncio.sleep(120)
     except asyncio.CancelledError:
         return
 
     while True:
         try:
             import urllib.request
-            req = urllib.request.Request(health_url, headers={"User-Agent": "RenderKeepAlive/1.0"})
+            req = urllib.request.Request(health_url, method="HEAD", headers={"User-Agent": "RenderKeepAlive/1.0"})
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=15).read())
-            print(f"[KeepAlive] Successfully pinged {health_url} to keep server awake.")
+            await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=10).close())
         except asyncio.CancelledError:
             break
         except Exception as e:
             print(f"[KeepAlive Note] Self-ping status: {e}")
 
         try:
-            await asyncio.sleep(600)  # Ping every 10 minutes
+            await asyncio.sleep(840)  # Ping every 14 minutes (just under Render's 15m idle window)
         except asyncio.CancelledError:
             break
 
@@ -301,7 +352,10 @@ async def lifespan(app: FastAPI):
     try:
         mongo_client = motor.motor_asyncio.AsyncIOMotorClient(
             MONGO_URI,
-            serverSelectionTimeoutMS=5000
+            serverSelectionTimeoutMS=5000,
+            compressors="zlib",
+            maxPoolSize=10,
+            minPoolSize=1,
         )
         db = mongo_client[DB_NAME]
         messages_col = db[COL_MSGS]
@@ -414,8 +468,21 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Our Sweet Space 💕 - Couple Server", lifespan=lifespan)
 
-# Compress HTTP responses > 500 bytes to minimize outbound bandwidth
-app.add_middleware(GZipMiddleware, minimum_size=500)
+# Compress HTTP responses > 256 bytes to minimize outbound bandwidth
+app.add_middleware(GZipMiddleware, minimum_size=256, compresslevel=6)
+
+@app.middleware("http")
+async def add_cache_headers_for_uploads(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/uploads/") and response.status_code == 200:
+        response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+    return response
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match")
+    if not inm:
+        return False
+    return etag in [tag.strip() for tag in inm.split(",")]
 
 # Allow CORS for Next.js on Vercel or local development
 app.add_middleware(
@@ -449,6 +516,7 @@ class PrivateRoom:
         self.active_users: Dict[str, float] = {}       # username -> last_seen
         self.last_seen_history: Dict[str, float] = {} # username -> last seen timestamp (persists after offline)
         self.pin = PRIVATE_PIN
+        self._last_broadcast_users: Optional[List[str]] = None
 
     def get_online_users(self) -> List[str]:
         now = time.time()
@@ -500,20 +568,25 @@ class PrivateRoom:
     async def broadcast(self, msg: dict, exclude: Optional[str] = None):
         dead = []
         exclude_norm = normalize_username(exclude) if exclude else None
+        payload_text = json.dumps(msg, separators=(",", ":"))
         for user, ws in list(self.connections.items()):
             if exclude_norm and normalize_username(user) == exclude_norm:
                 continue
             try:
-                await ws.send_json(msg)
+                await ws.send_text(payload_text)
             except Exception:
                 dead.append((user, ws))
         for u, w in dead:
             self.release(u, w)
 
-    async def broadcast_users(self):
+    async def broadcast_users(self, force: bool = False):
+        users = self.get_online_users()
+        if not force and users == self._last_broadcast_users:
+            return
+        self._last_broadcast_users = users
         await self.broadcast({
             "type": "users_update",
-            "users": self.get_online_users()
+            "users": users
         })
 
 
@@ -624,10 +697,15 @@ def get_next_seq() -> int:
 
 async def save_message(msg: dict):
     """Persist message to MongoDB Atlas and memory cache so chat survives rejoin/restart."""
-    global memory_messages
+    global memory_messages, _has_expiring_messages
     content = str(msg.get("content", "")).strip()
     if not content and not msg.get("image") and not msg.get("audio"):
         return  # Reject dummy/empty messages
+    if msg.get("expires_at"):
+        _has_expiring_messages = True
+    _bump_data_version()
+    if msg.get("image"):
+        _bump_images_version()
 
     # Always ensure photo is decrypted and stored in its original form in storage/MongoDB
     if msg.get("image") and isinstance(msg["image"], str) and msg["image"].startswith("enc:v1:"):
@@ -837,7 +915,9 @@ async def load_messages(since_id: Optional[str] = None, after_seq: Optional[int]
     return valid_mem[-limit:]
 
 async def save_settings(new_conf: dict):
+    global _settings_version
     settings_cache.update(new_conf)
+    _settings_version += 1
     if settings_col is not None:
         asyncio.create_task(db_save_settings(settings_cache))
 
@@ -899,69 +979,12 @@ async def publish_event(
         wire_event_doc["payload"] = wire_payload
 
     # 1. IMMEDIATE WebSocket broadcast (0ms wait!)
+    # Unified event envelope carries the full payload (no duplicate legacy broadcast)
     envelope = {
         "type": "event",
         "event": wire_event_doc
     }
     await room.broadcast(envelope)
-
-    # 2. Backward-compatible legacy event broadcasts
-    if event_type == "message.created":
-        await room.broadcast(wire_payload)
-    elif event_type == "nudge.created":
-        await room.broadcast({
-            "type": "nudge",
-            "sender": actor_id,
-            "timestamp": payload.get("timestamp", datetime.now().strftime("%H:%M")),
-            "time_ms": now_ms
-        })
-    elif event_type == "reaction.updated":
-        await room.broadcast({
-            "type": "reaction_update",
-            "msg_id": payload.get("msg_id"),
-            "reactions": payload.get("reactions"),
-            "sender": actor_id,
-            "emoji": payload.get("emoji")
-        })
-    elif event_type == "theme.updated":
-        await room.broadcast({
-            "type": "theme_update",
-            "theme": payload.get("theme"),
-            "sender": actor_id
-        })
-    elif event_type == "message.deleted":
-        await room.broadcast({
-            "type": "delete_message",
-            "msg_id": payload.get("msg_id")
-        })
-    elif event_type == "message.edited":
-        await room.broadcast({
-            "type": "message_edited",
-            "msg_id": payload.get("msg_id"),
-            "id": payload.get("id") or payload.get("msg_id"),
-            "content": payload.get("content"),
-            "isEdited": True,
-            "updatedAt": payload.get("updatedAt")
-        })
-    elif event_type == "message.deleted_for_everyone":
-        await room.broadcast({
-            "type": "message_deleted_for_everyone",
-            "msg_id": payload.get("msg_id"),
-            "id": payload.get("id") or payload.get("msg_id"),
-            "isDeletedForEveryone": True,
-            "deletedAt": payload.get("deletedAt")
-        })
-    elif event_type == "chat.cleared":
-        await room.broadcast({
-            "type": "chat_cleared",
-            "sender": "System",
-            "content": "Chat history cleared. 🗑️",
-            "timestamp": payload.get("timestamp", datetime.now().strftime("%H:%M")),
-            "time_ms": now_ms,
-            "cleared_at_ms": payload.get("cleared_at_ms"),
-            "cleared_before_seq": payload.get("cleared_before_seq"),
-            "id": f"m_{int(time.time()*1000)}_clear"
-        })
 
     return event_doc
 
@@ -1083,6 +1106,8 @@ async def join_room(req: JoinRequest, request: Request):
 
 @app.get("/health")
 @app.get("/api/health")
+@app.head("/health")
+@app.head("/api/health")
 async def health_check():
     """Health endpoint for Render monitoring, UptimeRobot, and self-ping."""
     return {
@@ -1093,12 +1118,17 @@ async def health_check():
     }
 
 @app.get("/api/messages")
-async def get_messages(request: Request, since_id: Optional[str] = None, after_seq: Optional[int] = None, limit: Optional[int] = 2000, username: Optional[str] = None):
+async def get_messages(request: Request, response: Response, since_id: Optional[str] = None, after_seq: Optional[int] = None, limit: Optional[int] = 2000, username: Optional[str] = None):
     auth_user = await get_optional_authenticated_user(request)
     viewer = auth_user or (normalize_username(username) if username else None)
     if viewer:
         room.touch(viewer)
     safe_limit = min(max(1, limit or 2000), 5000)
+
+    etag = f'"msg-{_data_version}-{_settings_version}-{viewer or "anon"}-{since_id or ""}-{after_seq if after_seq is not None else ""}-{safe_limit}"'
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+
     msgs = await load_messages(since_id=since_id, after_seq=after_seq, limit=safe_limit, viewer=viewer)
     # Encrypt photos for safe transit across the network
     wire_msgs = []
@@ -1109,6 +1139,8 @@ async def get_messages(request: Request, since_id: Optional[str] = None, after_s
             wire_msgs.append(m_wire)
         else:
             wire_msgs.append(m)
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
     return {
         "messages": wire_msgs,
         "cleared_at_ms": settings_cache.get("cleared_at_ms", 0),
@@ -1211,6 +1243,7 @@ async def acknowledge_delivery(req: Request):
         "status": status
     })
 
+    _bump_data_version()
     if messages_col is not None:
         asyncio.create_task(db_update_status(msg_id, status))
 
@@ -1259,6 +1292,7 @@ async def toggle_reaction(req: ReactionPayload):
         "sender": sender,
         "emoji": emoji
     }
+    _bump_data_version()
     await publish_event("reaction.updated", sender, payload)
 
     if messages_col is not None:
@@ -1367,6 +1401,7 @@ async def perform_edit_message(msg_id: str, new_content: str, actor: str) -> dic
             "updatedAt": now_iso,
         },
     )
+    _bump_data_version()
     return ensure_msg_datetime(updated_msg)
 
 @app.patch("/api/messages/{msg_id}")
@@ -1378,6 +1413,8 @@ async def edit_message(msg_id: str, req: EditMessagePayload, request: Request):
 
 async def perform_delete_message(msg_id: str, mode: str, actor: str) -> dict:
     """Validate ownership and deletion mode, soft-delete in MongoDB/memory, and notify clients."""
+    _bump_data_version()
+    _bump_images_version()
     clean_id = (msg_id or "").strip()
     if not clean_id:
         raise HTTPException(status_code=400, detail="Invalid message ID")
@@ -1531,7 +1568,10 @@ async def delete_single_message(
 @app.delete("/api/messages")
 async def clear_messages():
     """Clear chat: photos are soft-deleted from chat view but remain permanently stored in MongoDB 'images' collection."""
-    global memory_messages, memory_events, memory_images, recent_msg_ids
+    global memory_messages, memory_events, memory_images, recent_msg_ids, _settings_version
+    _bump_data_version()
+    _bump_images_version()
+    _settings_version += 1
     now_iso = datetime.now(timezone.utc).isoformat()
     clear_time_ms = get_monotonic_time_ms()
     clear_seq = get_next_seq()
@@ -1657,8 +1697,18 @@ async def clear_messages():
     }
 
 @app.get("/api/images")
-async def get_all_images(include_cleared: bool = True):
-    """Retrieve all preserved photos from the dedicated MongoDB 'images' collection (or memory cache)."""
+async def get_all_images(request: Request, response: Response, include_cleared: bool = True):
+    """Retrieve all preserved photos from cache or MongoDB 'images' collection with ETag support."""
+    etag = f'"img-{_images_version}-{1 if include_cleared else 0}"'
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+
+    cached_entry = _images_cache.get(include_cleared)
+    if cached_entry and cached_entry[0] == _images_version:
+        response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "no-cache"
+        return {"images": cached_entry[1]}
+
     if images_col is not None:
         try:
             query: Dict[str, Any] = {}
@@ -1671,6 +1721,9 @@ async def get_all_images(include_cleared: bool = True):
                 if item.get("image"):
                     item["image"] = encrypt_photo(item["image"])
                 imgs.append(item)
+            _images_cache[include_cleared] = (_images_version, imgs)
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
             return {"images": imgs}
         except Exception as e:
             print(f"[DB Error] get_all_images: {e}")
@@ -1684,6 +1737,9 @@ async def get_all_images(include_cleared: bool = True):
         if item.get("image"):
             item["image"] = encrypt_photo(item["image"])
         fallback.append(item)
+    _images_cache[include_cleared] = (_images_version, fallback)
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
     return {"images": fallback}
 
 # ─────────────────────────────────────────────
@@ -1691,14 +1747,18 @@ async def get_all_images(include_cleared: bool = True):
 # ─────────────────────────────────────────────
 
 @app.get("/api/events")
-async def get_events(after_seq: Optional[int] = None, limit: int = 250):
+async def get_events(request: Request, response: Response, after_seq: Optional[int] = None, limit: int = 250):
     """Retrieve event catch-up stream from MongoDB Atlas or memory cache, strictly respecting chat-clear boundary."""
-    purge_dummy_messages()
     limit = min(max(1, limit), 500)
     cleared_seq = settings_cache.get("cleared_before_seq", 0)
     cleared_ms = settings_cache.get("cleared_at_ms", 0)
-
     effective_after_seq = max(cleared_seq, after_seq if after_seq is not None else 0)
+
+    etag = f'"ev-{_data_version}-{_settings_version}-{effective_after_seq}-{limit}"'
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+
+    purge_dummy_messages()
 
     raw_evs = []
     if events_col is not None:
@@ -1739,6 +1799,8 @@ async def get_events(after_seq: Optional[int] = None, limit: int = 250):
         else:
             wire_evs.append(ev)
 
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
     return {
         "events": wire_evs,
         "cleared_at_ms": cleared_ms,
@@ -1767,7 +1829,12 @@ async def purge_dummies():
 # ─────────────────────────────────────────────
 
 @app.get("/api/settings")
-async def get_settings():
+async def get_settings(request: Request, response: Response):
+    etag = f'"cfg-{_settings_version}"'
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
     return settings_cache
 
 @app.post("/api/settings")
@@ -1810,12 +1877,17 @@ async def get_last_seen(username: Optional[str] = None):
     return {"last_seen": result}
 
 @app.get("/api/activity-pattern")
-async def get_activity_pattern_endpoint(username: Optional[str] = None):
+async def get_activity_pattern_endpoint(request: Request, response: Response, username: Optional[str] = None):
     """
     Return the dominant activity time-period for a given user.
     If username is omitted, returns patterns for all tracked users.
     Response: { "Him": {"pattern": "night", "label": "Usually active at night", "emoji": "🌙", "total_samples": 42}, ... }
     """
+    etag = f'"act-{_activity_version}-{username or "all"}"'
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=120"})
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "private, max-age=120"
     if username:
         u_norm = normalize_username(username)
         pattern = get_activity_pattern(u_norm)
@@ -1838,7 +1910,7 @@ async def user_leave(username: Optional[str] = None):
             "type": "partner_offline",
             "username": username
         }, exclude=username)
-        await room.broadcast_users()
+        await room.broadcast_users(force=True)
     return {"status": "left"}
 
 # ─────────────────────────────────────────────
@@ -1856,23 +1928,32 @@ def _get_configured_stun_servers() -> List[dict]:
 def _fetch_turn_ice_servers(username: str) -> tuple[List[dict], int, bool]:
     """
     Generate or fetch short-lived TURN credentials using the configured provider.
-    Supported providers via TURN_PROVIDER env var:
-      - 'metered': Metered.ca API (METERED_APP_NAME, METERED_API_KEY)
-      - 'cloudflare': Cloudflare Calls TURN API (CLOUDFLARE_TURN_KEY_ID, CLOUDFLARE_TURN_API_TOKEN)
-      - 'coturn_hmac': Standard Coturn REST/HMAC-SHA1 (TURN_URLS, TURN_SECRET)
-    Falls back to STUN-only if TURN is not configured.
+    Caches credentials in-memory for up to min(ttl // 2, 1800)s to avoid redundant
+    outbound Service-Initiated API calls.
     """
     ice_servers = _get_configured_stun_servers()
     provider = os.getenv("TURN_PROVIDER", "").strip().lower()
     ttl = int(os.getenv("TURN_TTL_SECONDS", "3600"))
     turn_configured = False
 
+    if not provider:
+        return ice_servers, ttl, turn_configured
+
+    cache_key = f"{provider}:{username}" if provider == "coturn_hmac" else provider
+    now = time.time()
+    cached = _turn_cache.get(cache_key)
+    if cached and cached[0] > now:
+        _, cached_servers, cached_ttl, cached_ok = cached
+        return cached_servers, cached_ttl, cached_ok
+
+    session = _get_http_session()
+
     if provider == "metered":
         app_name = os.getenv("METERED_APP_NAME", "").strip()
         api_key = os.getenv("METERED_API_KEY", "").strip()
         if app_name and api_key:
             try:
-                resp = requests.get(
+                resp = session.get(
                     f"https://{app_name}.metered.live/api/v1/turn/credentials",
                     params={"apiKey": api_key},
                     timeout=5,
@@ -1890,7 +1971,7 @@ def _fetch_turn_ice_servers(username: str) -> tuple[List[dict], int, bool]:
         api_token = os.getenv("CLOUDFLARE_TURN_API_TOKEN", "").strip()
         if key_id and api_token:
             try:
-                resp = requests.post(
+                resp = session.post(
                     f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers",
                     headers={
                         "Authorization": f"Bearer {api_token}",
@@ -1917,7 +1998,7 @@ def _fetch_turn_ice_servers(username: str) -> tuple[List[dict], int, bool]:
         if turn_urls_raw and turn_secret:
             urls = [u.strip() for u in turn_urls_raw.split(",") if u.strip()]
             if urls:
-                expiry = int(time.time()) + ttl
+                expiry = int(now) + ttl
                 turn_user = f"{expiry}:{username}"
                 digest = hmac.new(
                     turn_secret.encode("utf-8"),
@@ -1931,6 +2012,10 @@ def _fetch_turn_ice_servers(username: str) -> tuple[List[dict], int, bool]:
                     "credential": turn_cred,
                 })
                 turn_configured = True
+
+    if turn_configured:
+        cache_ttl = max(30, min(ttl // 2, 1800))
+        _turn_cache[cache_key] = (now + cache_ttl, ice_servers, ttl, turn_configured)
 
     return ice_servers, ttl, turn_configured
 
@@ -2325,7 +2410,7 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
     room.connections[username] = websocket
     room.touch(username)
 
-    await room.broadcast_users()
+    await room.broadcast_users(force=True)
 
     # Instantly sync current couple theme & settings to connecting client
     await websocket.send_json({
@@ -2520,7 +2605,7 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
             "username": username,
             "last_seen_ts": last_seen_ts
         }, exclude=username)
-        await room.broadcast_users()
+        await room.broadcast_users(force=True)
     except Exception as e:
         print(f"[WS Error] Exception with user {username}: {e}")
         last_seen_ts = time.time()
@@ -2532,7 +2617,7 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
             "username": username,
             "last_seen_ts": last_seen_ts
         }, exclude=username)
-        await room.broadcast_users()
+        await room.broadcast_users(force=True)
 
 # ─────────────────────────────────────────────
 # Media Upload API & Static Files

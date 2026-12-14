@@ -447,15 +447,9 @@ def run_tests():
                 assert_test("WS broadcasts edit event to Him and Her",
                     (him_ev.get("type") in ("event", "message_edited")) and (her_ev.get("type") in ("event", "message_edited"))
                 )
-                # Drain legacy/envelope pair
-                ws_him.receive_json()
-                ws_her.receive_json()
-
                 # Her edits her own message
                 r_edit_her = client.patch("/api/messages/ed_her_1", json={"content": "Edited Her text"}, headers=her_headers)
                 assert_test("Her edits her own message (200)", r_edit_her.status_code == 200 and r_edit_her.json()["message"]["content"] == "Edited Her text")
-                ws_him.receive_json()
-                ws_her.receive_json()
                 ws_him.receive_json()
                 ws_her.receive_json()
 
@@ -474,8 +468,6 @@ def run_tests():
                 # Delete for everyone: Her deletes ed_her_1 for both
                 r_del_all = client.delete("/api/messages/ed_her_1?mode=for_everyone", headers=her_headers)
                 assert_test("Her deletes own message for everyone (200)", r_del_all.status_code == 200 and r_del_all.json().get("mode") == "for_everyone")
-                ws_him.receive_json()
-                ws_her.receive_json()
                 ws_him.receive_json()
                 ws_her.receive_json()
 
