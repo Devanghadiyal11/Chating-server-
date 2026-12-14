@@ -2596,28 +2596,32 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
                 await publish_event("message.created", username, chat_item, event_id=f"ev_msg_{chat_item['id']}")
 
     except WebSocketDisconnect:
-        last_seen_ts = time.time()
-        room.last_seen_history[username] = last_seen_ts
+        replaced_by_newer = room.connections.get(username) not in (None, websocket)
         room.release(username, websocket)
-        _schedule_call_disconnect_cleanup(username)
-        await room.broadcast({
-            "type": "partner_offline",
-            "username": username,
-            "last_seen_ts": last_seen_ts
-        }, exclude=username)
-        await room.broadcast_users(force=True)
+        if not replaced_by_newer:
+            last_seen_ts = time.time()
+            room.last_seen_history[username] = last_seen_ts
+            _schedule_call_disconnect_cleanup(username)
+            await room.broadcast({
+                "type": "partner_offline",
+                "username": username,
+                "last_seen_ts": last_seen_ts
+            }, exclude=username)
+            await room.broadcast_users()
     except Exception as e:
         print(f"[WS Error] Exception with user {username}: {e}")
-        last_seen_ts = time.time()
-        room.last_seen_history[username] = last_seen_ts
+        replaced_by_newer = room.connections.get(username) not in (None, websocket)
         room.release(username, websocket)
-        _schedule_call_disconnect_cleanup(username)
-        await room.broadcast({
-            "type": "partner_offline",
-            "username": username,
-            "last_seen_ts": last_seen_ts
-        }, exclude=username)
-        await room.broadcast_users(force=True)
+        if not replaced_by_newer:
+            last_seen_ts = time.time()
+            room.last_seen_history[username] = last_seen_ts
+            _schedule_call_disconnect_cleanup(username)
+            await room.broadcast({
+                "type": "partner_offline",
+                "username": username,
+                "last_seen_ts": last_seen_ts
+            }, exclude=username)
+            await room.broadcast_users()
 
 # ─────────────────────────────────────────────
 # Media Upload API & Static Files
